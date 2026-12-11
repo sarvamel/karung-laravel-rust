@@ -45,8 +45,8 @@ To enable crates.io publishing:
 Without the variable, the workflow still creates the GitHub release and never uploads to crates.io.
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 A manual `cargo publish -p karung-laravel --features sqlite` works too. The `--features` flag is

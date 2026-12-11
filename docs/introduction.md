@@ -1,63 +1,111 @@
 # Introduction
 
-`karung-laravel` is a stock and reservation engine for
-[Laravel for Rust](https://crates.io/crates/laravel-rust). It answers one question well: how many
-units of a SKU may a caller take right now, and how do we hold them without overselling?
+`karung-laravel` is a quantity ledger for [Laravel for Rust](https://crates.io/crates/laravel-rust).
+It answers three questions without knowing what the numbers mean:
 
-The package is backend-only. It owns the levels, the movement ledger, and the holds; the application
-owns routes, checkout, and UI.
+1. How many units of an item sit at a location?
+2. What changed, when, and why?
+3. How many units are held for a caller on an interval of time?
+
+The package is a kernel. It stores balances, movements, and claims. It does not own an item master,
+a booking calendar, a supplier list, or an HTTP API. Those belong to a wrapper package.
 
 ## The model
 
-- `StockItem`: the SKU, a name, a unit, and an optional low-stock threshold. The SKU is unique,
-  trimmed, and upper-cased, so a lookup works whatever case the caller uses.
-- `StockLevel`: `quantity` on hand and `reserved` held, for one item at one location. The pair
-  `(item_id, location)` is unique.
-- `StockMovement`: an append-only record of every change to `quantity`. It carries the kind
-  (`receive`, `issue`, `adjust`, `transfer_in`, `transfer_out`, `commit`), the signed change, an
-  optional reason, and an optional external reference.
-- `StockReservation`: a hold of a quantity for an owner (`owner_type`, `owner_id`) with a status and
-  an expiry.
+- `Balance`: `quantity` on hand for one opaque item at one opaque location. The pair
+  `(item, location)` is unique. The quantity never drops below zero.
+- `Movement`: an append-only signed change to a balance. It carries the opaque `kind`, an optional
+  `reference`, the claim that produced it, the other leg of a transfer when it is one, and an
+  optional `idempotency_key`.
+- `Claim`: `quantity` held on `[starts_at, ends_at)` for an opaque `owner`, with `consumed` and
+  `released` units and a status of `Held`, `Consumed`, or `Released`.
 
-`available = quantity - reserved` is the number a new hold may take. It is computed, never stored, so
-it cannot drift from its inputs.
+`item`, `location`, `kind`, and `owner` are strings. The kernel trims them, checks their length, and
+stores them. It never parses a prefix, a colon, or a number. A wrapper chooses the convention, such as
+`sku:TEA-01`, `lot:TEA-01:LOT-9`, `asset:CAM-001`, or `pool:CHAIR`.
 
 ## Invariants
 
-1. `quantity >= 0`.
-2. `reserved >= 0`.
-3. `reserved <= quantity`.
-4. Every change to `quantity` writes one movement.
+1. A balance quantity is zero or more.
+2. A claim quantity is positive, and its interval starts before it ends.
+3. A claim's consumed and released units never sum above its quantity.
+4. Every change to a balance writes exactly one movement.
+5. `available` is always derived: `quantity - open claims active at the requested time`, clamped at
+   zero.
+6. A held claim never takes more capacity than the balance has at any instant of its interval.
+7. A retry with the same idempotency key does not write a second time.
 
-Receiving, issuing, adjusting, transferring, reserving, releasing, and committing all run in a
-transaction that locks the affected level with `SELECT ... FOR UPDATE`. A hold therefore cannot
-read a stale `reserved` count. On SQLite, writers serialize instead of locking rows, which gives the
-same guarantee.
+`available` is computed, never stored. A balance that is deleted or edited outside the ledger cannot
+drift a stored availability column, because there is no such column.
 
-## Two books, on purpose
+## Three records, two books
 
-Movements record changes to `quantity`. Holds and releases change only `reserved`, so they are
-recorded as reservation status changes, not as movements. This keeps one source of truth per number:
-the ledger explains the stock, and the reservation rows explain the claims on it.
+Balances say how much stock exists now. Movements explain how it got there. Claims say how much stock
+is spoken for over time.
 
-`adjust` takes a signed delta and refuses to drop a level below its reserved count. There is no
-"set to" operation, because a set would hide the size of the correction from the ledger.
+A claim does not change a balance. It is a promise about capacity, not a physical move. `consume`
+turns part of that promise into a movement: the balance drops by the consumed quantity and the claim's
+open units drop by the same amount. `release` drops the remaining promise without a movement, in full
+or in part.
 
-## Time
+Keeping these separate matters. A warehouse can hold stock for an order without taking it off the
+shelf. A rental can claim a pool for next week while the pool is still on the shelf today. A cafe can
+apply a sale and leave no claim behind.
 
-A reservation can expire. The engine checks the clock when a caller commits or releases a hold, and
-the scheduled `karung:expire` command frees holds whose time passed. Between a hold's expiry and the
-next prune, its units still count as reserved; this delay is bounded by the schedule, which runs every
-five minutes.
+## Availability
 
-Committing an expired hold frees it and returns `StockError::ReservationExpired`. A caller that
-retries should reserve again instead of assuming the old hold is still good.
+`available(item, location, at)` subtracts the held claims that cover `at`.
+
+`available_between(item, location, start, end)` subtracts the peak concurrency of the held claims that
+overlap the interval. Two claims that meet at a boundary do not overlap, so they do not add. Two
+claims that overlap each other do add, and a new claim must fit next to both.
+
+`get_claim` and `claims` read the claim side without changing it. A wrapper uses them to show booking
+state, find a claim by owner, or page a status. The overlap filter follows the same half-open rule as
+availability.
+
+The peak, not the sum, is the right measure: a new claim that spans the whole interval must be
+available at every instant, so the tightest instant decides.
+
+## Time and physical movement
+
+A negative `apply` and a `transfer` check the claims active at `now`. They do not check future claims.
+The kernel cannot know whether a future promise should block a physical movement today; a rental
+wrapper may want it to, while a warehouse may not. A wrapper that needs the stronger rule keeps the
+units out of circulation itself.
+
+The kernel does not run a clock or a scheduler. A claim past its `ends_at` stops counting against
+capacity, but its row stays `Held` until the wrapper releases or consumes it. There is no expiry
+status and no background job.
+
+Timestamps are stored to the whole second. `claim` truncates the interval to seconds before it
+validates and stores it. A caller that passes a sub-second interval shorter than one second gets
+`InvalidInterval`, because the stored interval would be empty.
+
+## Concurrency
+
+Every write locks the rows it reads:
+
+- `apply` locks the balance before it reads or changes the quantity.
+- `transfer` locks both balances in primary-key order, so opposite transfers cannot deadlock.
+- `claim` locks the balance before it reads the overlapping claims.
+- `consume` locks the claim, then the balance.
+- `release` locks the claim, so a partial release cannot race a consume.
+
+SQLite serializes writers instead of taking row locks. PostgreSQL and MySQL take the row locks the
+calls ask for. The tests run on all three.
+
+Idempotency keys use a unique index. A retry that finds the key returns the existing records instead
+of writing again. `apply`, `transfer`, and `consume` also return the movement or movements of the
+first call, so a wrapper can link its document to the audit trail. A retry that reuses a key for a
+different operation returns `LedgerError::KeyConflict`. The check compares the stored operation's
+item, location, quantity, kind, reference, and claim, not only the key.
 
 ## Why the tables are prefixed
 
-The tables are `karung_items`, `karung_levels`, `karung_movements`, and `karung_reservations`. Rust
-modules already keep `StockLevel` apart from an application's own types, but a database has one
-namespace, so the prefix keeps migrations predictable.
+The tables are `karung_balances`, `karung_claims`, and `karung_movements`. Rust modules already keep
+`Balance` apart from an application's own types, but a database has one namespace, so the prefix keeps
+migrations predictable.
 
 ## Drivers
 

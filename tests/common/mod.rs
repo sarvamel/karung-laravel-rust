@@ -11,10 +11,6 @@ pub fn configure() -> ApplicationBuilder {
         .with_providers(|providers| {
             providers.add(KarungServiceProvider);
         })
-        .with_envs([
-            ("KARUNG_DEFAULT_LOCATION", "main"),
-            ("KARUNG_RESERVATION_TTL_MINUTES", "30"),
-        ])
         .refresh_database();
 
     // Local runs use SQLite in memory. CI sets TEST_DATABASE_URL to run the

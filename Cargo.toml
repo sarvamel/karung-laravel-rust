@@ -1,13 +1,13 @@
 [package]
 name = "karung-laravel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Stock levels, movements, and reservations for Laravel for Rust: a ledger per SKU and location with safe concurrent holds."
+description = "A low-level quantity ledger for Laravel for Rust: opaque item and location balances, an append-only movement log, and time-interval capacity claims."
 license = "MIT"
 repository = "https://github.com/sarvamel/karung-laravel-rust"
 readme = "README.md"
-keywords = ["laravel", "inventory", "stock", "reservation", "rust"]
+keywords = ["laravel", "ledger", "inventory", "stock", "reservation"]
 categories = ["development-tools", "web-programming"]
 include = [
     "src/**",

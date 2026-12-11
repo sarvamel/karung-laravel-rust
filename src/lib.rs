@@ -1,9 +1,18 @@
-//! Stock levels, movements, and reservations for
+//! A low-level quantity ledger for
 //! [Laravel for Rust](https://crates.io/crates/laravel-rust).
 //!
-//! `KarungServiceProvider` registers the package's configuration, migrations,
-//! the [`Inventory`] service, and its console commands. Register it in your
-//! application:
+//! `karung` is a kernel, not an inventory application. It stores a balance per
+//! opaque item and location, an append-only movement per change, and a claim
+//! that holds capacity on a time interval. It never sees a SKU, a lot, a
+//! supplier, a booking, or an HTTP status. A warehouse, rental, or cafe package
+//! wraps the ledger and gives those words meaning.
+//!
+//! Writes return the records they created, including movement IDs, and claim
+//! reads expose a filtered, paged view. Both exist so a wrapper can link its own
+//! documents to the ledger without duplicating the log.
+//!
+//! `KarungServiceProvider` registers the package's migrations and the [`Ledger`]
+//! service:
 //!
 //! ```no_run
 //! use laravel::Application;
@@ -16,44 +25,51 @@
 //!     .create();
 //! ```
 //!
-//! Reserve stock at checkout, then commit the hold once payment clears. The
-//! engine locks the level row, checks availability, and records the movement in
-//! one transaction:
+//! Apply a change, then hold capacity:
 //!
 //! ```no_run
 //! use laravel::container::Inject;
-//! use karung_laravel::{Inventory, NewItem, Owner};
+//! use karung_laravel::{ApplyStock, ClaimStock, Ledger};
+//! use laravel::now;
+//! use laravel::prelude::{Dates, ToSpan};
 //!
-//! async fn checkout(inventory: Inject<Inventory>) -> laravel::Result<String> {
-//!     inventory
-//!         .add_item(NewItem::new("TEA-01", "Black tea").unit("box"))
+//! async fn checkout(ledger: Inject<Ledger>) -> Result<(), karung_laravel::LedgerError> {
+//!     ledger
+//!         .apply(ApplyStock::new("sku:TEA-01", "main", 10, "receive"))
 //!         .await?;
-//!     inventory.receive("TEA-01", None, 10, None).await?;
 //!
-//!     let order = Owner::new("order", 42);
-//!     let hold = inventory.reserve("TEA-01", None, 2, &order, None).await?;
-//!     inventory.commit(hold.id).await?;
+//!     let starts_at = now().timestamp();
+//!     let ends_at = now().plus(30.minutes()).timestamp();
 //!
-//!     Ok(format!("Order {} took 2 boxes", order.id))
+//!     ledger
+//!         .claim(ClaimStock::new(
+//!             "sku:TEA-01",
+//!             "main",
+//!             2,
+//!             starts_at,
+//!             ends_at,
+//!             "order:42",
+//!         ))
+//!         .await?;
+//!
+//!     Ok(())
 //! }
 //! ```
 //!
-//! [`StockError`] carries an HTTP status, so a handler can return it with `?`
-//! and let Laravel render the response.
-//!
-//! See `docs/` for configuration, the engine API, and the console commands.
+//! [`LedgerError`] has no HTTP status, because the kernel cannot know how a
+//! wrapper should answer. See `docs/` for the contract and the wrapper examples.
 
-mod config;
-mod console;
 mod error;
 mod models;
 mod provider;
 mod services;
 mod support;
 
-pub use config::KarungConfig;
-pub use error::{StockError, StockResult};
-pub use models::{MovementKind, ReservationStatus, StockItem, StockLevel, StockMovement, StockReservation};
+pub use error::{LedgerError, LedgerResult};
+pub use models::{Balance, Claim, ClaimStatus, Movement};
 pub use provider::KarungServiceProvider;
-pub use services::inventory::Inventory;
-pub use support::{NewItem, Owner};
+pub use services::ledger::Ledger;
+pub use support::{
+    ApplyResult, ApplyStock, ClaimQuery, ClaimStock, ConsumeClaim, ConsumeResult, MovementQuery, ReleaseClaim,
+    TransferResult, TransferStock,
+};
