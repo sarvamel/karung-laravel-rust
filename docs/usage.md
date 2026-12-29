@@ -1,158 +1,285 @@
 # Usage
 
-`Inventory` is the entry point. Resolve it from the container in a handler or a command:
+`Ledger` is the entry point. Resolve it from the container in a handler, a command, or a wrapper
+service:
 
 ```rust
 use laravel::container::Inject;
-use karung_laravel::Inventory;
+use karung_laravel::Ledger;
 
-async fn stock(inventory: Inject<Inventory>) -> laravel::Result<String> {
-    let available = inventory.available("TEA-01", None).await?;
+async fn stock(ledger: Inject<Ledger>) -> Result<String, karung_laravel::LedgerError> {
+    let available = ledger.available("sku:TEA-01", "main", laravel::now().timestamp()).await?;
 
     Ok(format!("{available} boxes available"))
 }
 ```
 
-Outside a container, build one with `Inventory::new("main", 30)`, where the arguments are the default
-location and the default hold time in minutes.
+Outside a container, `Ledger::new()` builds a handle. It holds no state; the database does.
 
-## Items
+## Applying a change
 
 ```rust
-use karung_laravel::{Inventory, NewItem};
+use karung_laravel::ApplyStock;
 
-let inventory = Inventory::new("main", 30);
+ledger
+    .apply(ApplyStock::new("sku:TEA-01", "main", 10, "receive").reference("PO-1"))
+    .await?;
 
-inventory
-    .add_item(NewItem::new("TEA-01", "Black tea").unit("box").low_stock_threshold(5))
+ledger
+    .apply(ApplyStock::new("sku:TEA-01", "main", -2, "issue").reference("ORDER-9"))
     .await?;
 ```
 
-`NewItem` validates before it reaches the database: a SKU is 1–128 characters after trimming, a name is
-1–255, a unit is 1–64, and a threshold is zero or more. `add_item` rejects a duplicate SKU with
-`StockError::AlreadyExists`, and the unique index covers the race between two inserts.
+- A positive delta adds stock and writes a movement with that delta.
+- A negative delta removes stock. It fails with `InsufficientBalance` when the balance minus the
+  claims active at `now` cannot cover it.
+- A zero delta is rejected with `InvalidQuantity`.
+- The movement's `kind` is required and opaque. The wrapper decides its vocabulary.
 
-SKUs are upper-cased and locations are lower-cased before they are stored or compared, so `tea-01`
-and `TEA-01` are the same item on every database. MySQL's default collation would otherwise decide
-that for us, and it disagrees with SQLite and PostgreSQL.
+`apply` returns `ApplyResult { balance, movement }`. It creates the balance row on first use, so a
+receipt at a new location does not need a setup step. The movement ID is the audit link to the change;
+a wrapper can store it next to its own document without querying the log again.
 
-## Receiving, issuing, and adjusting
-
-```rust
-inventory.receive("TEA-01", None, 10, Some("PO-1")).await?;
-inventory.issue("TEA-01", Some("shop"), 2, Some("ORDER-9")).await?;
-inventory.adjust("TEA-01", None, -1, Some("damaged")).await?;
-```
-
-- `receive` adds stock and writes a `receive` movement.
-- `issue` removes stock only when `available` covers it, and writes an `issue` movement.
-- `adjust` applies a signed delta, refuses zero, and refuses to leave `quantity < reserved`. It writes
-  an `adjust` movement with the delta it applied.
-
-A zero or negative quantity is rejected with `StockError::InvalidQuantity`. A take that the level
-cannot cover returns `StockError::InsufficientStock` with the requested and available numbers.
-
-## Transfers
+## Transferring stock
 
 ```rust
-inventory.transfer("TEA-01", "main", "shop", 3, Some("TR-4")).await?;
+use karung_laravel::TransferStock;
+
+ledger
+    .transfer(TransferStock::new("sku:TEA-01", "main", "shop", 3).reference("TR-4"))
+    .await?;
 ```
 
-A transfer locks both levels in key order, so two transfers in opposite directions cannot deadlock. It
-checks the source's availability, writes a `transfer_out` movement at the source and a
-`transfer_in` movement at the destination. Both locations must differ; `SameLocation` otherwise.
+A transfer locks both balances in primary-key order, so two transfers in opposite directions cannot
+deadlock. It checks the source's availability against the claims active at `now`, writes a negative
+movement at the source and a positive movement at the destination, and returns
+`TransferResult { source, destination, outgoing, incoming }`. The two movements point at each other
+through `pair_id`.
 
-## Holds
+Both locations must differ; `SameLocation` otherwise. The default kind for both rows is `transfer`;
+`.kind("stock_move")` overrides it.
 
-Reserve stock when a checkout starts, then commit it when payment clears:
+## Claims
+
+A claim holds capacity on `[starts_at, ends_at)`:
 
 ```rust
-use karung_laravel::{Owner, ReservationStatus};
+use laravel::time::{Dates, ToSpan};
+use karung_laravel::ClaimStock;
 
-let order = Owner::new("order", 42);
+let starts_at = laravel::now().timestamp();
+let ends_at = starts_at.plus(2.hours());
 
-let hold = inventory.reserve("TEA-01", None, 2, &order, None).await?;
-assert_eq!(hold.status, ReservationStatus::Held);
-
-// Payment failed, or the customer cancelled.
-inventory.release(hold.id).await?;
+let claim = ledger
+    .claim(ClaimStock::new(
+        "pool:CHAIR",
+        "branch:bandung",
+        4,
+        starts_at,
+        ends_at,
+        "booking:01J8Z",
+    ))
+    .await?;
 ```
 
-or:
+The claim succeeds when the balance has room for it next to the peak of the held claims that
+overlap. It does not change the balance. `claim.open()` is `quantity - consumed - released`, never
+below zero.
+
+A claim's owner is opaque and can be any string up to 255 bytes. Use it to find the claim from the
+wrapper's own tables, or store the claim ID there.
+
+### Reading claims
 
 ```rust
-let hold = inventory.reserve("TEA-01", None, 2, &order, None).await?;
+use karung_laravel::ClaimQuery;
 
-// Payment cleared.
-inventory.commit(hold.id).await?;
+let stored = ledger.get_claim(claim.id).await?;
+let held = ledger
+    .claims(
+        ClaimQuery::new()
+            .owner("booking:01J8Z")
+            .status(karung_laravel::ClaimStatus::Held),
+    )
+    .await?;
 ```
 
-`reserve` locks the level, checks availability, increments `reserved`, and writes the reservation in
-one transaction. Pass `Some(15.minutes())` to override the engine's default hold time. The owner's
-class is trimmed and lower-cased with the reservation.
+`get_claim` returns `Option<Claim>`. `claims` returns the newest claims first and accepts optional
+filters for item, location, owner, status, and an interval that a claim overlaps. Pass
+`ClaimQuery::before(id)` to page, and `.limit(n)` to bound the page (1–100).
 
-`release` frees the hold and leaves the stock in place. `commit` takes the units out of `quantity` and
-`reserved` and writes a `commit` movement. Both reject a reservation that is not `Held` with
-`StockError::ReservationClosed`.
+The overlap filter uses the same half-open rule as availability: a claim matches when
+`starts_at < end` and `ends_at > start`. A released or consumed claim still matches unless `status`
+narrows the query.
 
-## Expiry
-
-The provider schedules `karung:expire` every five minutes:
+### Consuming
 
 ```rust
-let expired = inventory.expire().await?;
+use karung_laravel::ConsumeClaim;
+
+ledger.consume(ConsumeClaim::new(claim.id, 2)).await?;
 ```
 
-`expire` frees every `Held` reservation whose `expires_at` passed and marks it `Expired`. Committing
-or releasing an expired hold also frees it; `commit` then returns
-`StockError::ReservationExpired`.
+`consume` lowers the balance and the claim's open units by the same amount, writes a negative
+movement with `claim_id`, and returns `ConsumeResult { claim, movement }`. A claim can be consumed in
+several calls. When the claim has no open units left, the status becomes `Consumed` if nothing was
+released, or `Released` if some units were freed earlier.
 
-## Reading
+Consuming a `Released` or `Consumed` claim returns `ClaimClosed`. Consuming more than the open units
+returns `ClaimOverConsumed` with the claim ID, requested quantity, and open quantity.
+
+### Releasing
 
 ```rust
-let level = inventory.level("TEA-01", None).await?;
-let all = inventory.levels("TEA-01").await?;             // ordered by location
-let open = inventory.open_reservations("TEA-01").await?; // held, newest first
-let mine = inventory.reservations(&order).await?;        // one owner, newest first
-let recent = inventory.movements("TEA-01", 20).await?;   // newest first, limit 1–100
+use karung_laravel::ReleaseClaim;
+
+// Release every open unit.
+ledger.release(claim.id).await?;
+
+// Release up to three units in total.
+ledger
+    .release(ReleaseClaim::new(claim.id).released_total(3))
+    .await?;
 ```
 
-`StockLevel::available()` returns `quantity - reserved`. `available(sku, location)` returns zero when
-the item has no level at that location yet.
+`release` frees open units without writing a movement. It writes no movement at all, because no
+stock moves. `released_total(n)` is the cumulative number of units released from the claim, not the
+additional amount. A retry with the same total returns the claim unchanged. Leave it unset to release
+every open unit.
+
+A partial release keeps the claim `Held` while it still has open units. When no open units remain,
+the claim becomes `Released` if at least one unit was released. A claim that was already fully
+consumed stays `Consumed`. A total above `quantity - consumed` returns `ClaimOverReleased`.
+
+The kernel never expires a claim. A claim past `ends_at` stops counting against capacity but stays
+`Held` until the wrapper releases or consumes it. A wrapper that releases expired bookings owns the
+job and the policy.
+
+## Reading availability
+
+```rust
+use laravel::time::ToSpan;
+
+let now = laravel::now().timestamp();
+let later = now.plus(1.hours());
+
+let at_now = ledger.available("pool:CHAIR", "branch:bandung", now).await?;
+let on_interval = ledger
+    .available_between("pool:CHAIR", "branch:bandung", now, later)
+    .await?;
+```
+
+`available` subtracts the held claims that cover one instant. A claim counts when
+`starts_at <= at < ends_at`.
+
+`available_between` subtracts the peak concurrency of the held claims that overlap the interval. A
+claim that ends where another starts does not overlap it. The result is the largest quantity a new
+claim may take anywhere on the interval, not the sum of the free space in different moments.
+
+Both return zero when no balance exists at the location yet. `balance` returns `Option<Balance>`, so
+a wrapper can distinguish "never stocked" from "stocked and empty".
+
+## Reading movements
+
+```rust
+use karung_laravel::MovementQuery;
+
+let page = ledger
+    .movements(
+        MovementQuery::new()
+            .item("sku:TEA-01")
+            .kind("receive")
+            .limit(20),
+    )
+    .await?;
+```
+
+Movements come newest first, ordered by primary key. Filters are optional; values are normalized the
+same way as writes. `limit` is clamped to 1–100.
+
+`from` is inclusive and `to` is exclusive, so `.between(start, end)` selects `[start, end)`. Both are
+truncated to whole seconds, matching the timestamp columns. A range that starts at or after its end
+returns `InvalidInterval`.
+
+To page, pass the ID of the last row of a page:
+
+```rust
+let next = ledger
+    .movements(MovementQuery::new().before(page.last().unwrap().id))
+    .await?;
+```
+
+A cursor of zero or less returns `InvalidCursor`. The primary key is the tiebreaker, so rows written
+in the same second still page deterministically.
+
+## Idempotency
+
+`apply`, `transfer`, `claim`, and `consume` accept an optional idempotency key:
+
+```rust
+use karung_laravel::ApplyStock;
+
+ledger
+    .apply(ApplyStock::new("sku:TEA-01", "main", 10, "receive").idempotency_key("po-1:line-3"))
+    .await?;
+```
+
+The first call writes. A retry with the same key returns the existing record without writing again:
+`apply` and `transfer` return the current balances plus the movements written by the first call, and
+`claim` and `consume` return the current claim (and, for `consume`, the first call's movement). A
+retry that reuses the key for a different item, location, quantity, kind, reference, or claim returns
+`KeyConflict`.
+
+A transfer stores the key on the outgoing movement, so the key identifies the source side of the
+move. The ledger cannot tell a retry with a different destination from the original. Use a key that
+is unique per transfer, such as `transfer:01J...`, rather than a key derived only from the source.
+
+Keys are trimmed, and an empty key means no key. A key longer than 191 bytes returns `InvalidKey`.
+The unique index is per table, so a wrapper should namespace its keys by operation, such as
+`order:42:claim` and `order:42:consume`.
+
+Idempotency is not a substitute for a transaction. A wrapper that writes its own row and a ledger
+movement must run both in one `db::transaction`, or reconcile after a crash.
 
 ## Errors
 
-`StockError` derives `thiserror::Error` and `laravel::errors::Status`, so each expected failure carries
-an HTTP status:
+`LedgerError` derives `thiserror::Error` and is `#[non_exhaustive]`. It carries no HTTP status; a
+wrapper maps each variant to its API.
 
-| Error | Status | When |
-| --- | --- | --- |
-| `InvalidSku`, `InvalidName`, `InvalidUnit`, `InvalidLocation` | 422 | A value cannot identify its record |
-| `InvalidQuantity`, `NegativeThreshold` | 422 | A number is out of range |
-| `AlreadyExists` | 409 | The SKU is taken |
-| `NotFound`, `LevelNotFound` | 404 | The item or level is missing |
-| `InsufficientStock`, `ReservedStock` | 409 | The level cannot cover the operation |
-| `SameLocation` | 422 | A transfer names one location twice |
-| `ReservationNotFound` | 404 | The reservation ID is unknown |
-| `ReservationClosed`, `ReservationMismatch` | 409 | The hold is not usable |
-| `ReservationExpired` | 422 | The hold's time passed |
-| `InvalidOwner` | 422 | The owner is malformed |
-| `Database` | 500 | The database rejected the write |
+| Error | Meaning |
+| --- | --- |
+| `InvalidItem`, `InvalidLocation`, `InvalidKind`, `InvalidOwner` | A key is empty or too long |
+| `InvalidReference`, `InvalidKey` | An optional string is too long |
+| `InvalidQuantity(i64)` | A quantity is zero, negative, or out of range |
+| `InvalidInterval` | A time range starts at or after its end |
+| `SameLocation(String)` | A transfer uses one location twice |
+| `BalanceNotFound(String, String)` | A locked balance row disappeared |
+| `InsufficientBalance(item, location, requested, available)` | A change or claim cannot fit |
+| `ClaimNotFound(i64)` | No claim has this ID |
+| `ClaimClosed(i64, &'static str)` | The claim is `consumed` or `released` |
+| `ClaimOverConsumed(claim, requested, open)` | A consume exceeds the open units |
+| `ClaimOverReleased(claim, requested, releasable)` | A release total exceeds the units that can be freed |
+| `MovementNotFound(i64)` | A paired transfer movement disappeared |
+| `KeyConflict(String)` | The key already belongs to another operation |
+| `QuantityOverflow` | An addition or subtraction left the `i64` range |
+| `InvalidCursor(i64)` | A claim or movement page cursor is not positive |
+| `Database(laravel::Error)` | The store rejected the write |
 
-## Console
+A wrapper typically maps validation variants to 422, `InsufficientBalance` and `ClaimClosed` to 409,
+`ClaimNotFound` to 404, and `Database` to 500. The kernel does not decide that.
 
-```sh
-laravel karung:item:create TEA-01 "Black tea" --unit box --low-stock 5
-laravel karung:receive TEA-01 10 --reference PO-1
-laravel karung:issue TEA-01 2 --location shop
-laravel karung:adjust TEA-01 -1 --reason damaged
-laravel karung:transfer TEA-01 3 --from main --to shop
-laravel karung:reserve TEA-01 2 --owner-id 42 --ttl-minutes 60
-laravel karung:release 1
-laravel karung:commit 1
-laravel karung:stock --low
-laravel karung:show TEA-01
-laravel karung:expire
-```
+## Wrappers
 
-`karung:show` prints the item, its levels, its held reservations, and its five latest movements.
+A warehouse wrapper might use `sku:*` for items, `bin:*` for locations, and `receive`, `issue`,
+`adjust`, and `transfer` for kinds. It uses claims for order holds and `consume` when an order ships.
+
+A rental wrapper might use `pool:CAMERA` or `asset:CAM-001` for items, `branch:*` for locations, and
+`claim` on the booking interval. It consumes at pickup, releases on cancellation, and uses
+`ReleaseClaim::released_total` when a booking shrinks. A no-show job uses `claims` to find expired
+`Held` claims and releases them.
+
+A cafe wrapper might use ingredient SKUs and outlet locations, applying negative movements on each
+sale. It may not use claims at all.
+
+In every case, the wrapper owns the keys, the meaning of a kind, the status codes, the clock policy,
+and any extra tables for orders, bookings, assets, or recipes.

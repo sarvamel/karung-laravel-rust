@@ -2,11 +2,11 @@
 
 Status: catatan kerja, bukan spesifikasi dan bukan keputusan final.
 
-> **Superseded 2026-12-11.** Keputusan scope berubah: `karung` menjadi engine
-> agregat dengan dimensi lot (bulk adalah `lot_policy = none`); serialized tetap
-> di luar cakupan. Lot punya tabel sendiri, SKU tidak pernah dibuat per lot, dan
-> reservasi tetap lot-agnostic (lot dipilih FEFO saat commit/issue). Bagian
-> "Keputusan scope" dan "Implikasi ke karung" di bawah adalah catatan
+> **Superseded 2026-12-11.** Keputusan scope berubah: `karung` menjadi kernel
+> ledger minimal (balance, movement, claim) dan tidak memiliki item master, lot,
+> serial, command, config, atau schedule. Catatan lot-aware yang sempat
+> dirancang tidak diadopsi. Lihat `docs/notes/2026-12-11-kernel-reduction.md`.
+> Bagian "Keputusan scope" dan "Implikasi ke karung" di bawah adalah catatan
 > 2026-12-10, bukan keputusan yang berlaku.
 
 ## Konteks

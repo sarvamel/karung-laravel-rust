@@ -22,16 +22,15 @@ async fn home() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use laravel::container::resolve;
     use laravel::testing::prelude::*;
+
+    use karung_laravel::{ApplyStock, Ledger};
 
     fn create() -> Application {
         configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_envs([
-                ("DB_CONNECTION", "sqlite"),
-                ("DATABASE_URL", "sqlite::memory:"),
-                ("KARUNG_DEFAULT_LOCATION", "main"),
-            ])
+            .with_envs([("DB_CONNECTION", "sqlite"), ("DATABASE_URL", "sqlite::memory:")])
             .refresh_database()
             .create()
     }
@@ -42,20 +41,17 @@ mod tests {
     }
 
     #[laravel::test(app = create)]
-    async fn the_package_commands_run(app: Application) {
-        app.command("karung:item:create TEA-01 \"Black tea\"")
-            .await
-            .assert_successful()
-            .assert_error_output_contains("Created item `TEA-01`");
+    async fn the_ledger_service_works(_app: Application) -> laravel::Result<()> {
+        let ledger = resolve::<Ledger>().await.unwrap();
 
-        app.command("karung:receive TEA-01 2")
-            .await
-            .assert_successful()
-            .assert_error_output_contains("Received at `main`: 2 on hand");
+        ledger
+            .apply(ApplyStock::new("sku:TEA-01", "main", 2, "receive"))
+            .await?;
 
-        app.command("karung:stock")
-            .await
-            .assert_successful()
-            .assert_output_contains("TEA-01");
+        let balance = ledger.balance("sku:TEA-01", "main").await?;
+
+        assert_eq!(balance.map(|balance| balance.quantity), Some(2));
+
+        Ok(())
     }
 }
